@@ -11,7 +11,7 @@
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="悦畅享 3.5.0: 激励视频免看直接发奖 / 开屏·插屏不展示 (穿山甲+优量汇+百度)" />
+            android:value="悦畅享 3.5.0: 激励视频免看直接发奖 / 开屏·插屏不展示 (穿山甲+优量汇+百度); 日志见 /sdcard/Download/AdBypassXposed" />
         <meta-data
             android:name="xposedminversion"
             android:value="82" />

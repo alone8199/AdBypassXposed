@@ -1,5 +1,9 @@
 package com.workbuddy.adbypass;
 
+import android.app.Application;
+import android.content.Context;
+import android.os.Bundle;
+
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Member;
 import java.lang.reflect.Method;
@@ -20,15 +24,16 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
 
 /**
- * AdBypassHook —— 配合 LSPatch(本地模式) 使用的 Xposed 模块
+ * AdBypassHook —— 配合 LSPatch(本地模式/嵌入模式) 使用的 Xposed 模块
  * 目标: 悦畅享 com.yuechangxiangv.app (v3.5.0)
  *
- * 逻辑与 ad_bypass.js 完全一致:
- *   - 通过 hook ClassLoader.loadClass 感知任意 ClassLoader 加载的广告 SDK 类
+ * 逻辑:
+ *   - hook ClassLoader.loadClass 感知任意 ClassLoader 加载的广告 SDK 类
  *     (本 APK 有加固壳, 业务 dex 运行时动态解密; GDT/百度插件由独立 DexClassLoader 加载)
- *   - 对穿山甲/优量汇/百度的激励视频、开屏、插屏做拦截:
- *       激励视频 show -> 直接触发奖励回调 + 完播 + 关闭
- *       开屏/插屏 -> 直接触发结束回调, 不展示
+ *   - 激励视频: 拦截 show -> 直接触发奖励回调 + 完播 + 关闭
+ *   - 开屏/插屏: 拦截 show -> 直接触发结束回调, 不展示
+ *   - 所有异常与崩溃堆栈写入 /sdcard/Download/AdBypassXposed/AdBypass.log
+ *   - 若在该目录创建空文件 disable, 模块只记日志不生效(紧急恢复用)
  */
 public class AdBypassHook implements IXposedHookLoadPackage {
 
@@ -48,21 +53,11 @@ public class AdBypassHook implements IXposedHookLoadPackage {
     };
 
     private static final String[] SETTER_NAMES = {
-            "setRewardADListener",
-            "setRewardVideoAdListener",
-            "setRewardVideoAdRewardListener",
-            "setSplashAdListener",
-            "setSplashADListener",
-            "setSplashListener",
-            "setAdInteractionListener",
-            "setSplashAdInteractionListener",
-            "setRewardAdInteractionListener",
-            "setAdListener",
-            "setADListener",
-            "setListener",
-            "setInterstitialADListener",
-            "setUnifiedInterstitialADListener",
-            "setRewardListener"
+            "setRewardADListener", "setRewardVideoAdListener", "setRewardVideoAdRewardListener",
+            "setRewardAdListener", "setSplashAdListener", "setSplashADListener", "setSplashListener",
+            "setAdInteractionListener", "setSplashAdInteractionListener", "setRewardAdInteractionListener",
+            "setAdListener", "setADListener", "setListener",
+            "setInterstitialADListener", "setUnifiedInterstitialADListener", "setRewardListener"
     };
 
     private static final String[] CLOSE_NAMES = {
@@ -76,10 +71,9 @@ public class AdBypassHook implements IXposedHookLoadPackage {
 
     private static final String[] SPLASH_DONE_NAMES = {
             "onADTimeOver", "onADClosed", "onADDismissed", "onSplashDismiss",
-            "onSplashClose", "onAdSkip", "onADSkip", "onAdClose", "onADClose", "onVideoClose"
+            "onSplashClose", "onAdSkip", "onADSkip", "onADClose", "onADClose", "onVideoClose"
     };
 
-    /** 各类广告实例 -> 回调 listener */
     private static final Map<Object, Object> CSJ_REWARD =
             Collections.synchronizedMap(new WeakHashMap<Object, Object>());
     private static final Map<Object, Object> CSJ_SPLASH =
@@ -95,40 +89,92 @@ public class AdBypassHook implements IXposedHookLoadPackage {
     private static final Map<Object, Object> BAIDU_SPLASH =
             Collections.synchronizedMap(new WeakHashMap<Object, Object>());
 
-    // 每个 store 的最后一次 listener, 兜底 hashCode 不稳定/构造阶段为空的场景
     private static Object lastCsjReward, lastCsjSplash, lastGdtReward, lastGdtSplash,
             lastGdtInter, lastBaiduReward, lastBaiduSplash;
 
     @Override
     public void handleLoadPackage(LoadPackageParam lpparam) throws Throwable {
+        AdBypassLog.init(null);
         if (lpparam == null || !TARGET_PKG.equals(lpparam.packageName)) return;
 
+        AdBypassLog.i(TAG, "loaded in " + lpparam.packageName + ", classloader=" + lpparam.classLoader);
         XposedBridge.log(TAG + "loaded in " + lpparam.packageName);
+
+        try {
+            installCrashHandler();
+        } catch (Throwable t) {
+            AdBypassLog.e(TAG, "installCrashHandler failed", t);
+        }
+
+        if (AdBypassLog.isDisabled()) {
+            AdBypassLog.i(TAG, "disabled by flag file; hooks NOT installed");
+            XposedBridge.log(TAG + "disabled by flag file");
+            return;
+        }
+
+        try {
+            XposedHelpers.findAndHookMethod(Application.class, "attach", Context.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                AdBypassLog.attachContext((Context) param.thisObject);
+                                AdBypassLog.i(TAG, "Application attached: "
+                                        + param.thisObject.getClass().getName());
+                            } catch (Throwable t) {
+                                AdBypassLog.e(TAG, "attach hook", t);
+                            }
+                        }
+                    });
+        } catch (Throwable t) {
+            AdBypassLog.e(TAG, "hook Application.attach failed", t);
+        }
 
         try {
             XposedHelpers.findAndHookMethod(ClassLoader.class, "loadClass", String.class,
                     new XC_MethodHook() {
                         @Override
-                        protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                        protected void afterHookedMethod(MethodHookParam param) {
                             if (Boolean.TRUE.equals(IN_HOOK.get())) return;
-                            Object r = param.getResult();
-                            Object a = param.args[0];
-                            if (!(r instanceof Class) || !(a instanceof String)) return;
-                            String cn = (String) a;
-                            if (!isAdClassName(cn)) return;
-                            IN_HOOK.set(Boolean.TRUE);
                             try {
-                                processClass((Class<?>) r);
+                                Object r = param.getResult();
+                                Object a = param.args[0];
+                                if (!(r instanceof Class) || !(a instanceof String)) return;
+                                String cn = (String) a;
+                                if (!isAdClassName(cn)) return;
+                                IN_HOOK.set(Boolean.TRUE);
+                                try {
+                                    processClass((Class<?>) r);
+                                } catch (Throwable t) {
+                                    AdBypassLog.e(TAG, "processClass " + cn + " failed", t);
+                                } finally {
+                                    IN_HOOK.set(Boolean.FALSE);
+                                }
                             } catch (Throwable t) {
-                                XposedBridge.log(TAG + "processClass " + cn + " err: " + t);
-                            } finally {
-                                IN_HOOK.set(Boolean.FALSE);
+                                AdBypassLog.e(TAG, "loadClass hook", t);
                             }
                         }
                     });
         } catch (Throwable t) {
+            AdBypassLog.e(TAG, "hook ClassLoader.loadClass failed", t);
             XposedBridge.log(TAG + "hook loadClass fail: " + t);
         }
+    }
+
+    private static void installCrashHandler() {
+        final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            @Override
+            public void uncaughtException(Thread t, Throwable e) {
+                try {
+                    AdBypassLog.crash("app", t, e);
+                } catch (Throwable ignored) {
+                }
+                if (prev != null) {
+                    prev.uncaughtException(t, e);
+                }
+            }
+        });
     }
 
     private static boolean isAdClassName(String cn) {
@@ -138,6 +184,12 @@ public class AdBypassHook implements IXposedHookLoadPackage {
                 || cn.startsWith("com.baidu.mobads.");
     }
 
+    /** 只替换 void/boolean 返回的方法, 避免返回 null 给调用方引发空指针崩溃 */
+    private static boolean canReplace(Method m) {
+        Class<?> r = m.getReturnType();
+        return r == void.class || r == boolean.class;
+    }
+
     // ---------------------------------------------------------------
     // 分发
     // ---------------------------------------------------------------
@@ -145,6 +197,7 @@ public class AdBypassHook implements IXposedHookLoadPackage {
         if (clazz == null) return;
         if (!PROCESSED.add(clazz)) return;
         final String name = clazz.getName();
+        AdBypassLog.i(TAG, "seen ad class " + name);
 
         if ("com.qq.e.ads.rewardvideo.RewardVideoAD".equals(name)) { hookGdtReward(clazz); return; }
         if ("com.qq.e.ads.splash.SplashAD".equals(name)) { hookGdtSplash(clazz); return; }
@@ -170,12 +223,15 @@ public class AdBypassHook implements IXposedHookLoadPackage {
         for (final Method m : methodsNamed(clazz, "showRewardVideoAd")) {
             Class<?>[] pt = m.getParameterTypes();
             if (pt.length < 1 || !"android.app.Activity".equals(pt[0].getName())) continue;
+            if (!canReplace(m)) { AdBypassLog.i(TAG, "skip unsafe " + m); continue; }
             if (!HOOKED_MEMBERS.add(m)) continue;
             XposedBridge.hookMethod(m, new XC_MethodReplacement() {
                 @Override
-                protected Object replaceHookedMethod(MethodHookParam param) throws Throwable {
-                    XposedBridge.log(TAG + "CSJ showRewardVideoAd intercepted -> grant reward");
-                    fireReward(pick(CSJ_REWARD, param.thisObject, lastCsjReward));
+                protected Object replaceHookedMethod(MethodHookParam param) {
+                    try {
+                        AdBypassLog.i(TAG, "CSJ showRewardVideoAd intercepted -> grant reward");
+                        fireReward(pick(CSJ_REWARD, param.thisObject, lastCsjReward));
+                    } catch (Throwable t) { AdBypassLog.e(TAG, "CSJ reward hook", t); }
                     return m.getReturnType() == boolean.class ? Boolean.TRUE : null;
                 }
             });
@@ -186,12 +242,15 @@ public class AdBypassHook implements IXposedHookLoadPackage {
     private void hookPangleSplash(final Class<?> clazz) {
         captureSetters(clazz, CSJ_SPLASH, 2);
         for (final Method m : methodsNamed(clazz, "showSplashAd")) {
+            if (!canReplace(m)) { AdBypassLog.i(TAG, "skip unsafe " + m); continue; }
             if (!HOOKED_MEMBERS.add(m)) continue;
             XposedBridge.hookMethod(m, new XC_MethodReplacement() {
                 @Override
-                protected Object replaceHookedMethod(MethodHookParam param) throws Throwable {
-                    XposedBridge.log(TAG + "CSJ showSplashAd intercepted -> finish splash");
-                    fireSplash(pick(CSJ_SPLASH, param.thisObject, lastCsjSplash));
+                protected Object replaceHookedMethod(MethodHookParam param) {
+                    try {
+                        AdBypassLog.i(TAG, "CSJ showSplashAd intercepted -> finish splash");
+                        fireSplash(pick(CSJ_SPLASH, param.thisObject, lastCsjSplash));
+                    } catch (Throwable t) { AdBypassLog.e(TAG, "CSJ splash hook", t); }
                     return m.getReturnType() == boolean.class ? Boolean.TRUE : null;
                 }
             });
@@ -207,12 +266,15 @@ public class AdBypassHook implements IXposedHookLoadPackage {
 
         for (final Method m : methodsNamed(clazz, "loadAD")) {
             if (m.getParameterTypes().length != 0) continue;
+            if (!canReplace(m)) continue;
             if (!HOOKED_MEMBERS.add(m)) continue;
             XposedBridge.hookMethod(m, new XC_MethodReplacement() {
                 @Override
-                protected Object replaceHookedMethod(MethodHookParam param) throws Throwable {
-                    XposedBridge.log(TAG + "GDT RewardVideoAD.loadAD intercepted -> onADLoad");
-                    invokeNoArg(pick(GDT_REWARD, param.thisObject, lastGdtReward), "onADLoad");
+                protected Object replaceHookedMethod(MethodHookParam param) {
+                    try {
+                        AdBypassLog.i(TAG, "GDT RewardVideoAD.loadAD -> onADLoad");
+                        invokeNoArg(pick(GDT_REWARD, param.thisObject, lastGdtReward), "onADLoad");
+                    } catch (Throwable t) { AdBypassLog.e(TAG, "GDT loadAD hook", t); }
                     return null;
                 }
             });
@@ -220,12 +282,15 @@ public class AdBypassHook implements IXposedHookLoadPackage {
 
         for (final String mn : new String[]{"showAD", "show"}) {
             for (final Method m : methodsNamed(clazz, mn)) {
+                if (!canReplace(m)) { AdBypassLog.i(TAG, "skip unsafe " + m); continue; }
                 if (!HOOKED_MEMBERS.add(m)) continue;
                 XposedBridge.hookMethod(m, new XC_MethodReplacement() {
                     @Override
-                    protected Object replaceHookedMethod(MethodHookParam param) throws Throwable {
-                        XposedBridge.log(TAG + "GDT reward show intercepted: " + mn);
-                        fireReward(pick(GDT_REWARD, param.thisObject, lastGdtReward));
+                    protected Object replaceHookedMethod(MethodHookParam param) {
+                        try {
+                            AdBypassLog.i(TAG, "GDT reward show intercepted: " + mn);
+                            fireReward(pick(GDT_REWARD, param.thisObject, lastGdtReward));
+                        } catch (Throwable t) { AdBypassLog.e(TAG, "GDT reward hook", t); }
                         return m.getReturnType() == boolean.class ? Boolean.TRUE : null;
                     }
                 });
@@ -240,18 +305,22 @@ public class AdBypassHook implements IXposedHookLoadPackage {
 
         for (final String mn : new String[]{"fetchAndShow", "fetchAd", "show", "loadAD"}) {
             for (final Method m : methodsNamed(clazz, mn)) {
+                if (!canReplace(m)) { AdBypassLog.i(TAG, "skip unsafe " + m); continue; }
                 if (!HOOKED_MEMBERS.add(m)) continue;
                 XposedBridge.hookMethod(m, new XC_MethodReplacement() {
                     @Override
-                    protected Object replaceHookedMethod(MethodHookParam param) throws Throwable {
-                        XposedBridge.log(TAG + "GDT splash intercepted: " + mn);
-                        fireSplash(pick(GDT_SPLASH, param.thisObject, lastGdtSplash));
-                        return null;
+                    protected Object replaceHookedMethod(MethodHookParam param) {
+                        try {
+                            AdBypassLog.i(TAG, "GDT splash intercepted: " + mn);
+                            fireSplash(pick(GDT_SPLASH, param.thisObject, lastGdtSplash));
+                        } catch (Throwable t) { AdBypassLog.e(TAG, "GDT splash hook", t); }
+                        return m.getReturnType() == boolean.class ? Boolean.TRUE : null;
                     }
                 });
             }
         }
         for (final Method m : methodsNamed(clazz, "preLoad")) {
+            if (!canReplace(m)) continue;
             if (!HOOKED_MEMBERS.add(m)) continue;
             XposedBridge.hookMethod(m, XC_MethodReplacement.DO_NOTHING);
         }
@@ -263,28 +332,34 @@ public class AdBypassHook implements IXposedHookLoadPackage {
 
         for (final String mn : new String[]{"show", "showAsPopupWindow", "showAsPopupWindowAtLocation"}) {
             for (final Method m : methodsNamed(clazz, mn)) {
+                if (!canReplace(m)) { AdBypassLog.i(TAG, "skip unsafe " + m); continue; }
                 if (!HOOKED_MEMBERS.add(m)) continue;
                 XposedBridge.hookMethod(m, new XC_MethodReplacement() {
                     @Override
-                    protected Object replaceHookedMethod(MethodHookParam param) throws Throwable {
-                        XposedBridge.log(TAG + "GDT interstitial intercepted: " + mn);
-                        Object l = pick(GDT_INTER, param.thisObject, lastGdtInter);
-                        invokeNoArg(l, "onADShow");
-                        invokeNoArg(l, "onADExpose");
-                        invokeNoArg(l, "onVideoComplete");
-                        invokeNoArg(l, "onADClose");
-                        return null;
+                    protected Object replaceHookedMethod(MethodHookParam param) {
+                        try {
+                            AdBypassLog.i(TAG, "GDT interstitial intercepted: " + mn);
+                            Object l = pick(GDT_INTER, param.thisObject, lastGdtInter);
+                            invokeNoArg(l, "onADShow");
+                            invokeNoArg(l, "onADExpose");
+                            invokeNoArg(l, "onVideoComplete");
+                            invokeNoArg(l, "onADClose");
+                        } catch (Throwable t) { AdBypassLog.e(TAG, "GDT interstitial hook", t); }
+                        return m.getReturnType() == boolean.class ? Boolean.TRUE : null;
                     }
                 });
             }
         }
         for (final String mn : new String[]{"loadAD", "loadFullScreenAD"}) {
             for (final Method m : methodsNamed(clazz, mn)) {
+                if (!canReplace(m)) continue;
                 if (!HOOKED_MEMBERS.add(m)) continue;
                 XposedBridge.hookMethod(m, new XC_MethodReplacement() {
                     @Override
-                    protected Object replaceHookedMethod(MethodHookParam param) throws Throwable {
-                        invokeNoArg(pick(GDT_INTER, param.thisObject, lastGdtInter), "onADLoaded");
+                    protected Object replaceHookedMethod(MethodHookParam param) {
+                        try {
+                            invokeNoArg(pick(GDT_INTER, param.thisObject, lastGdtInter), "onADLoaded");
+                        } catch (Throwable t) { AdBypassLog.e(TAG, "GDT inter load hook", t); }
                         return null;
                     }
                 });
@@ -301,24 +376,30 @@ public class AdBypassHook implements IXposedHookLoadPackage {
 
         for (final Method m : methodsNamed(clazz, "load")) {
             if (m.getParameterTypes().length != 0) continue;
+            if (!canReplace(m)) continue;
             if (!HOOKED_MEMBERS.add(m)) continue;
             XposedBridge.hookMethod(m, new XC_MethodReplacement() {
                 @Override
-                protected Object replaceHookedMethod(MethodHookParam param) throws Throwable {
-                    XposedBridge.log(TAG + "Baidu reward load intercepted -> onADLoaded");
-                    invokeNoArg(pick(BAIDU_REWARD, param.thisObject, lastBaiduReward), "onADLoaded");
+                protected Object replaceHookedMethod(MethodHookParam param) {
+                    try {
+                        AdBypassLog.i(TAG, "Baidu reward load -> onADLoaded");
+                        invokeNoArg(pick(BAIDU_REWARD, param.thisObject, lastBaiduReward), "onADLoaded");
+                    } catch (Throwable t) { AdBypassLog.e(TAG, "Baidu load hook", t); }
                     return null;
                 }
             });
         }
         for (final Method m : methodsNamed(clazz, "show")) {
             if (m.getParameterTypes().length != 0) continue;
+            if (!canReplace(m)) continue;
             if (!HOOKED_MEMBERS.add(m)) continue;
             XposedBridge.hookMethod(m, new XC_MethodReplacement() {
                 @Override
-                protected Object replaceHookedMethod(MethodHookParam param) throws Throwable {
-                    XposedBridge.log(TAG + "Baidu reward show intercepted -> grant reward");
-                    fireReward(pick(BAIDU_REWARD, param.thisObject, lastBaiduReward));
+                protected Object replaceHookedMethod(MethodHookParam param) {
+                    try {
+                        AdBypassLog.i(TAG, "Baidu reward show -> grant reward");
+                        fireReward(pick(BAIDU_REWARD, param.thisObject, lastBaiduReward));
+                    } catch (Throwable t) { AdBypassLog.e(TAG, "Baidu reward hook", t); }
                     return null;
                 }
             });
@@ -330,15 +411,19 @@ public class AdBypassHook implements IXposedHookLoadPackage {
         captureCtors(clazz, BAIDU_SPLASH, 7);
         captureSetters(clazz, BAIDU_SPLASH, 7);
 
-        for (final String mn : new String[]{"loadAndShow", "load", "show", "fetchAd", "start"}) {
+        // 去掉泛化的 "start", 避免误伤非广告生命周期方法
+        for (final String mn : new String[]{"loadAndShow", "load", "show", "fetchAd"}) {
             for (final Method m : methodsNamed(clazz, mn)) {
+                if (!canReplace(m)) { AdBypassLog.i(TAG, "skip unsafe " + m); continue; }
                 if (!HOOKED_MEMBERS.add(m)) continue;
                 XposedBridge.hookMethod(m, new XC_MethodReplacement() {
                     @Override
-                    protected Object replaceHookedMethod(MethodHookParam param) throws Throwable {
-                        XposedBridge.log(TAG + "Baidu splash intercepted: " + mn);
-                        fireSplash(pick(BAIDU_SPLASH, param.thisObject, lastBaiduSplash));
-                        return null;
+                    protected Object replaceHookedMethod(MethodHookParam param) {
+                        try {
+                            AdBypassLog.i(TAG, "Baidu splash intercepted: " + mn);
+                            fireSplash(pick(BAIDU_SPLASH, param.thisObject, lastBaiduSplash));
+                        } catch (Throwable t) { AdBypassLog.e(TAG, "Baidu splash hook", t); }
+                        return m.getReturnType() == boolean.class ? Boolean.TRUE : null;
                     }
                 });
             }
@@ -356,11 +441,14 @@ public class AdBypassHook implements IXposedHookLoadPackage {
                 XposedBridge.hookMethod(m, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
-                        Object arg = param.args[0];
-                        if (arg != null && isListenerLike(arg)) {
-                            store.put(param.thisObject, arg);
-                            rememberLast(storeId, arg);
-                        }
+                        try {
+                            Object arg = param.args[0];
+                            if (arg != null && isListenerLike(arg)) {
+                                store.put(param.thisObject, arg);
+                                rememberLast(storeId, arg);
+                                AdBypassLog.i(TAG, "captured listener from setter: " + arg.getClass().getName());
+                            }
+                        } catch (Throwable t) { AdBypassLog.e(TAG, "setter hook", t); }
                     }
                 });
             }
@@ -379,11 +467,14 @@ public class AdBypassHook implements IXposedHookLoadPackage {
             XposedBridge.hookMethod(c, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    Object l = findListener(param.args);
-                    if (l != null) {
-                        store.put(param.thisObject, l);
-                        rememberLast(storeId, l);
-                    }
+                    try {
+                        Object l = findListener(param.args);
+                        if (l != null) {
+                            store.put(param.thisObject, l);
+                            rememberLast(storeId, l);
+                            AdBypassLog.i(TAG, "captured listener from ctor: " + l.getClass().getName());
+                        }
+                    } catch (Throwable t) { AdBypassLog.e(TAG, "ctor hook", t); }
                 }
             });
         }
@@ -407,7 +498,7 @@ public class AdBypassHook implements IXposedHookLoadPackage {
             Object l = store.get(instance);
             if (l != null) return l;
         } catch (Throwable t) {
-            // ignore
+            AdBypassLog.e(TAG, "pick listener", t);
         }
         return last;
     }
@@ -420,10 +511,22 @@ public class AdBypassHook implements IXposedHookLoadPackage {
         return null;
     }
 
+    /** 匿名内部类类名里没有 Listener, 但实现的接口名有, 因此同时检查接口 */
     private static boolean isListenerLike(Object o) {
         if (o == null) return false;
-        String n = o.getClass().getName();
-        return n.contains("Listener") || n.contains("Callback");
+        Class<?> c = o.getClass();
+        for (int depth = 0; c != null && depth < 5; depth++, c = c.getSuperclass()) {
+            String n = c.getName();
+            if (n.contains("Listener") || n.contains("Callback")) return true;
+            try {
+                for (Class<?> itf : c.getInterfaces()) {
+                    String in = itf.getName();
+                    if (in.contains("Listener") || in.contains("Callback")) return true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
     }
 
     // ---------------------------------------------------------------
@@ -431,9 +534,10 @@ public class AdBypassHook implements IXposedHookLoadPackage {
     // ---------------------------------------------------------------
     private static void fireReward(Object l) {
         if (l == null) {
-            XposedBridge.log(TAG + "no reward listener captured");
+            AdBypassLog.i(TAG, "no reward listener captured");
             return;
         }
+        AdBypassLog.i(TAG, "fireReward on " + l.getClass().getName());
         invokeNoArg(l, "onAdShow");
         invokeNoArg(l, "onADShow");
 
@@ -446,7 +550,7 @@ public class AdBypassHook implements IXposedHookLoadPackage {
                 new Object[]{Boolean.TRUE, 1, "reward"});
         if (!paid) {
             paid = invokeSig(l, "onRewardArrived",
-                    new Class<?>[]{boolean.class, int.class, android.os.Bundle.class},
+                    new Class<?>[]{boolean.class, int.class, Bundle.class},
                     new Object[]{Boolean.TRUE, 0, null});
         }
         if (!paid) {
@@ -456,7 +560,7 @@ public class AdBypassHook implements IXposedHookLoadPackage {
         }
         if (!paid) paid = invokeNoArg(l, "onReward");
         if (!paid) paid = invokeNoArg(l, "onVideoDownloadSuccess");
-        if (!paid) XposedBridge.log(TAG + "no known reward callback matched on " + l.getClass().getName());
+        AdBypassLog.i(TAG, "reward paid callback matched=" + paid);
 
         invokeNoArg(l, "onVideoComplete");
         invokeNoArg(l, "onSkippedVideo");
@@ -474,9 +578,10 @@ public class AdBypassHook implements IXposedHookLoadPackage {
 
     private static void fireSplash(Object l) {
         if (l == null) {
-            XposedBridge.log(TAG + "no splash listener captured");
+            AdBypassLog.i(TAG, "no splash listener captured");
             return;
         }
+        AdBypassLog.i(TAG, "fireSplash on " + l.getClass().getName());
         for (String n : SPLASH_SHOW_NAMES) invokeNoArg(l, n);
         for (String n : SPLASH_DONE_NAMES) invokeNoArg(l, n);
     }
@@ -491,7 +596,7 @@ public class AdBypassHook implements IXposedHookLoadPackage {
                 if (invoke(m, l)) ok = true;
             }
         } catch (Throwable t) {
-            // ignore
+            AdBypassLog.e(TAG, "invokeNoArg " + name, t);
         }
         return ok;
     }
@@ -510,8 +615,10 @@ public class AdBypassHook implements IXposedHookLoadPackage {
         try {
             m.setAccessible(true);
             m.invoke(target, args);
+            AdBypassLog.i(TAG, "  callback " + m.getName() + " ok");
             return true;
         } catch (Throwable t) {
+            AdBypassLog.i(TAG, "  callback " + m.getName() + " failed: " + t);
             return false;
         }
     }
@@ -523,6 +630,7 @@ public class AdBypassHook implements IXposedHookLoadPackage {
         for (String n : names) {
             for (Method m : methodsNamed(clazz, n)) {
                 if (m.getReturnType() != boolean.class) continue;
+                if (m.getParameterTypes().length != 0) continue;
                 if (!HOOKED_MEMBERS.add(m)) continue;
                 XposedBridge.hookMethod(m, XC_MethodReplacement.returnConstant(Boolean.TRUE));
             }
@@ -543,7 +651,7 @@ public class AdBypassHook implements IXposedHookLoadPackage {
                 if (m.getName().equals(name)) out.add(m);
             }
         } catch (Throwable t) {
-            // ignore
+            AdBypassLog.e(TAG, "methodsNamed " + name, t);
         }
         return out;
     }
