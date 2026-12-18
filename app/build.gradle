@@ -1,0 +1,36 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.workbuddy.adbypass'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.workbuddy.adbypass'
+        minSdk 21
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    lint {
+        abortOnError false
+    }
+}
+
+dependencies {
+    // Xposed API 82 仅编译期使用, 运行时由 LSPatch/LSPosed 注入; jar 已随仓库内置, 构建不依赖外网 maven
+    compileOnly files('libs/xposed-api-82.jar')
+}
